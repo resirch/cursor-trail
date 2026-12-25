@@ -85,6 +85,8 @@ Copy `config.example.toml` as a reference. All settings live in one TOML file.
 | `string_color` | RGBA color of the string |
 | `string_width` | String thickness in pixels |
 
+If the image cannot be loaded, the app keeps running with the last avatar that worked (or the default circle), and **Settings** shows the reason under the image path. Settings does not save a path that cannot be loaded.
+
 ### Window
 
 | Key | Description |

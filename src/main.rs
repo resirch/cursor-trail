@@ -20,7 +20,7 @@ use overlay::OverlayWindow;
 use pendulum::PendulumAvatar;
 use render::{FrameBuffer, Sprite};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use trail::TrailSystem;
 use tray::{try_open_settings, TrayAction, TrayController};
@@ -63,7 +63,9 @@ fn main() -> Result<()> {
 
     let mut trail = TrailSystem::new();
     let mut avatar = PendulumAvatar::new();
-    let mut sprite = load_avatar_sprite(&config)?;
+    let mut sprite = None;
+    let avatar_problem = AvatarProblem::default();
+    refresh_avatar_sprite(&config, &mut sprite, &avatar_problem);
 
     let mut target_frame_time =
         Duration::from_secs_f64(1.0 / config.window.fps.max(1) as f64);
@@ -79,7 +81,12 @@ fn main() -> Result<()> {
         while let Some(action) = tray.try_recv_event() {
             match action {
                 TrayAction::OpenSettings => {
-                    let _ = try_open_settings(config_path.clone(), config.clone(), apply_tx.clone());
+                    let _ = try_open_settings(
+                        config_path.clone(),
+                        config.clone(),
+                        apply_tx.clone(),
+                        avatar_problem.clone(),
+                    );
                 }
                 TrayAction::ToggleTrail => {
                     config.trail.enabled = !config.trail.enabled;
@@ -88,7 +95,7 @@ fn main() -> Result<()> {
                 TrayAction::ToggleAvatar => {
                     config.avatar.enabled = !config.avatar.enabled;
                     let _ = config.save(&config_path);
-                    sprite = load_avatar_sprite(&config)?;
+                    refresh_avatar_sprite(&config, &mut sprite, &avatar_problem);
                     avatar.reset();
                 }
                 TrayAction::Quit => running = false,
@@ -101,9 +108,10 @@ fn main() -> Result<()> {
                 new_config,
                 &mut overlay,
                 &mut sprite,
+                &avatar_problem,
                 &mut avatar,
                 &mut target_frame_time,
-            )?;
+            );
         }
 
         if reload_rx.try_recv().is_ok() {
@@ -114,9 +122,10 @@ fn main() -> Result<()> {
                         new_config,
                         &mut overlay,
                         &mut sprite,
+                        &avatar_problem,
                         &mut avatar,
                         &mut target_frame_time,
-                    )?;
+                    );
                 }
                 Err(error) => eprintln!("Config reload failed: {error}"),
             }
@@ -167,14 +176,32 @@ fn apply_config(
     new_config: Config,
     _overlay: &mut OverlayWindow,
     sprite: &mut Option<Sprite>,
+    avatar_problem: &AvatarProblem,
     avatar: &mut PendulumAvatar,
     target_frame_time: &mut Duration,
-) -> Result<()> {
+) {
     *config = new_config;
-    *sprite = load_avatar_sprite(config)?;
+    refresh_avatar_sprite(config, sprite, avatar_problem);
     avatar.reset();
     *target_frame_time = Duration::from_secs_f64(1.0 / config.window.fps.max(1) as f64);
-    Ok(())
+}
+
+/// Why the avatar image could not be loaded, for the settings window to show.
+type AvatarProblem = Arc<Mutex<Option<String>>>;
+
+/// Loads the avatar image. If that fails, the last image that worked stays (or the default circle).
+fn refresh_avatar_sprite(config: &Config, sprite: &mut Option<Sprite>, problem: &AvatarProblem) {
+    let error = match load_avatar_sprite(config) {
+        Ok(loaded) => {
+            *sprite = loaded;
+            None
+        }
+        Err(error) => {
+            eprintln!("{error:#}");
+            Some(format!("{error:#}"))
+        }
+    };
+    *problem.lock().unwrap_or_else(|error| error.into_inner()) = error;
 }
 
 fn load_avatar_sprite(config: &Config) -> Result<Option<Sprite>> {
@@ -186,9 +213,13 @@ fn load_avatar_sprite(config: &Config) -> Result<Option<Sprite>> {
         return Ok(None);
     };
 
-    let image = image::open(path)
-        .with_context(|| format!("Failed to load avatar image at {}", path.display()))?;
+    let image = open_avatar_image(path)?;
     Ok(Some(Sprite::from_image(&image.to_rgba8())))
+}
+
+fn open_avatar_image(path: &Path) -> Result<image::DynamicImage> {
+    image::open(path)
+        .with_context(|| format!("Failed to load avatar image at {}", path.display()))
 }
 
 fn watch_config(path: &Path, reload_tx: mpsc::Sender<()>) -> Result<RecommendedWatcher> {
@@ -218,4 +249,53 @@ fn watch_config(path: &Path, reload_tx: mpsc::Sender<()>) -> Result<RecommendedW
     });
 
     Ok(watcher)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn problem_text(problem: &AvatarProblem) -> Option<String> {
+        problem.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_wrong_avatar_path_keeps_the_last_image_and_is_reported() {
+        let dir = std::env::temp_dir().join(format!("cursor-trail-avatar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.png");
+        image::RgbaImage::new(4, 6).save(&good).unwrap();
+        let not_an_image = dir.join("text.png");
+        std::fs::write(&not_an_image, "hello").unwrap();
+
+        let mut config = Config::default();
+        config.avatar.enabled = true;
+        let problem = AvatarProblem::default();
+        let mut sprite = None;
+
+        // The saved config is already broken when the app starts.
+        config.avatar.image_path = Some(dir.join("missing.png"));
+        refresh_avatar_sprite(&config, &mut sprite, &problem);
+        assert!(sprite.is_none());
+        assert!(problem_text(&problem).unwrap().contains("missing.png"));
+
+        config.avatar.image_path = Some(good);
+        refresh_avatar_sprite(&config, &mut sprite, &problem);
+        assert!(sprite.is_some());
+        assert_eq!(problem_text(&problem), None);
+
+        for wrong in [dir.join("missing.png"), not_an_image, dir.clone()] {
+            config.avatar.image_path = Some(wrong);
+            refresh_avatar_sprite(&config, &mut sprite, &problem);
+            assert!(sprite.is_some());
+            assert!(problem_text(&problem).is_some());
+        }
+
+        config.avatar.image_path = None;
+        refresh_avatar_sprite(&config, &mut sprite, &problem);
+        assert!(sprite.is_none());
+        assert_eq!(problem_text(&problem), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

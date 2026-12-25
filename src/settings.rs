@@ -1,13 +1,16 @@
 use crate::config::{AvatarConfig, Config, TrailConfig, WindowConfig};
+use crate::AvatarProblem;
 use anyhow::Result;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 pub fn run_settings_window(
     config_path: PathBuf,
     initial_config: Config,
     apply_tx: Sender<Config>,
+    avatar_problem: AvatarProblem,
 ) -> Result<()> {
     let window_icon = crate::icon::load_window_icon().ok();
     let mut viewport = egui::ViewportBuilder::default()
@@ -40,6 +43,8 @@ pub fn run_settings_window(
                 draft: initial_config,
                 apply_tx: apply_tx.clone(),
                 status: String::new(),
+                rejected_avatar: None,
+                avatar_problem,
             }))
         }),
     )
@@ -52,10 +57,17 @@ struct SettingsApp {
     draft: Config,
     apply_tx: Sender<Config>,
     status: String,
+    /// Why the avatar path in the last save was not saved.
+    rejected_avatar: Option<String>,
+    /// Why the running app could not load its avatar image.
+    avatar_problem: AvatarProblem,
 }
 
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The app reports avatar problems from its own thread.
+        ctx.request_repaint_after(Duration::from_millis(500));
+
         egui::TopBottomPanel::bottom("settings_actions").show(ctx, |ui| {
             ui.add_space(4.0);
             if !self.status.is_empty() {
@@ -67,6 +79,7 @@ impl eframe::App for SettingsApp {
                 }
                 if ui.button("Revert").clicked() {
                     self.draft = self.config.clone();
+                    self.rejected_avatar = None;
                     self.status = "Reverted unsaved changes.".to_string();
                 }
                 if ui.button("Close").clicked() {
@@ -102,7 +115,11 @@ impl eframe::App for SettingsApp {
                     });
                     ui.group(|ui| {
                         ui.set_min_width(ui.available_width() - 8.0);
-                        avatar_settings(ui, &mut self.draft.avatar);
+                        let problem = self.rejected_avatar.clone().or_else(|| {
+                            let problem = self.avatar_problem.lock();
+                            problem.unwrap_or_else(|error| error.into_inner()).clone()
+                        });
+                        avatar_settings(ui, &mut self.draft.avatar, problem.as_deref());
                     });
 
                     ui.add_space(12.0);
@@ -124,11 +141,26 @@ impl eframe::App for SettingsApp {
 
 impl SettingsApp {
     fn save_and_apply(&mut self) {
-        match self.draft.save(&self.config_path) {
+        // A wrong avatar path is not saved, so the next start still finds the last image that worked.
+        let mut config = self.draft.clone();
+        self.rejected_avatar = None;
+        if config.avatar.image_path != self.config.avatar.image_path {
+            if let Some(path) = &config.avatar.image_path {
+                if let Err(error) = crate::open_avatar_image(path) {
+                    self.rejected_avatar = Some(format!("{error:#}"));
+                    config.avatar.image_path = self.config.avatar.image_path.clone();
+                }
+            }
+        }
+
+        match config.save(&self.config_path) {
             Ok(()) => {
-                self.config = self.draft.clone();
+                self.config = config;
                 let _ = self.apply_tx.send(self.config.clone());
-                self.status = "Saved and applied.".to_string();
+                self.status = match self.rejected_avatar {
+                    None => "Saved and applied.".to_string(),
+                    Some(_) => "Saved and applied, except for the avatar image.".to_string(),
+                };
             }
             Err(error) => {
                 self.status = format!("Save failed: {error}");
@@ -170,7 +202,7 @@ fn trail_settings(ui: &mut egui::Ui, trail: &mut TrailConfig) {
     ui.label("Kill time retracts the trail toward the cursor when stopped. 0 = off.");
 }
 
-fn avatar_settings(ui: &mut egui::Ui, avatar: &mut AvatarConfig) {
+fn avatar_settings(ui: &mut egui::Ui, avatar: &mut AvatarConfig, problem: Option<&str>) {
     ui.checkbox(&mut avatar.enabled, "Enabled");
 
     let mut path_text = avatar
@@ -195,6 +227,10 @@ fn avatar_settings(ui: &mut egui::Ui, avatar: &mut AvatarConfig) {
             };
         }
     });
+    if let Some(problem) = problem {
+        ui.colored_label(ui.visuals().error_fg_color, problem);
+        ui.label("The last avatar that worked, or the default circle, is shown instead.");
+    }
 
     ui.add(
         egui::Slider::new(&mut avatar.string_length, 20.0..=300.0).text("String length"),
@@ -236,4 +272,63 @@ fn color_picker_rgba(ui: &mut egui::Ui, label: &str, color: &mut [u8; 4]) {
         ui.label(label);
         ui.color_edit_button_srgba_unmultiplied(color);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_avatar_path_is_not_saved() {
+        let dir = std::env::temp_dir().join(format!("cursor-trail-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.png");
+        image::RgbaImage::new(4, 4).save(&good).unwrap();
+
+        let mut config = Config::default();
+        config.avatar.enabled = true;
+        config.avatar.image_path = Some(good.clone());
+        let (apply_tx, apply_rx) = std::sync::mpsc::channel();
+        let mut app = SettingsApp {
+            config_path: dir.join("config.toml"),
+            config: config.clone(),
+            draft: config,
+            apply_tx,
+            status: String::new(),
+            rejected_avatar: None,
+            avatar_problem: AvatarProblem::default(),
+        };
+        app.draft.avatar.image_path = Some(dir.join("missing.png"));
+        app.draft.trail.width = 9.0;
+        app.save_and_apply();
+
+        let saved = Config::load(&app.config_path).unwrap();
+        assert_eq!(saved.avatar.image_path, Some(good.clone()));
+        assert_eq!(saved.trail.width, 9.0);
+        assert_eq!(apply_rx.recv().unwrap().avatar.image_path, Some(good));
+        assert!(app.rejected_avatar.as_ref().unwrap().contains("missing.png"));
+
+        app.draft.avatar.image_path = None;
+        app.save_and_apply();
+        let saved = Config::load(&app.config_path).unwrap();
+        assert_eq!(saved.avatar.image_path, None);
+        assert_eq!(app.rejected_avatar, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_avatar_problem_is_shown() {
+        let shown = |problem| {
+            let output = egui::Context::default().run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    avatar_settings(ui, &mut AvatarConfig::default(), problem);
+                });
+            });
+            format!("{:?}", output.shapes).contains("no such picture")
+        };
+
+        assert!(shown(Some("no such picture")));
+        assert!(!shown(None));
+    }
 }
