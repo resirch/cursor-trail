@@ -62,6 +62,7 @@ fn main() -> Result<()> {
     let mut frame = FrameBuffer::new(width, height);
 
     let mut trail = TrailSystem::new();
+    let mut drawn = None;
     let mut avatar = PendulumAvatar::new();
     let mut sprite = load_avatar_sprite(&config)?;
 
@@ -147,6 +148,19 @@ fn main() -> Result<()> {
 
         trail.update(cursor, &config.trail, dt);
         avatar.update(cursor, &config.avatar, dt);
+
+        // The window keeps its last picture, so a resting trail does not need to be drawn again.
+        // The avatar never comes to rest completely.
+        let picture =
+            (!config.avatar.enabled).then(|| (trail.snapshot(), config.trail.clone()));
+        if picture.is_some() && picture == drawn {
+            let elapsed = now.elapsed();
+            if elapsed < target_frame_time {
+                std::thread::sleep(target_frame_time - elapsed);
+            }
+            continue;
+        }
+        drawn = picture;
 
         frame.clear();
         trail.draw(&mut frame, &config.trail, cursor);
