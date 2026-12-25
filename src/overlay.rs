@@ -5,7 +5,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HGDIOBJ,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::render::FrameBuffer;
+use crate::render::{DirtyRect, FrameBuffer};
 
 const CLASS_NAME: &str = "CursorTrailOverlay";
 
@@ -26,6 +26,85 @@ pub struct OverlayWindow {
     height: u32,
     origin_x: i32,
     origin_y: i32,
+    surface: Surface,
+}
+
+/// The bitmap handed to the window. It lives as long as the overlay, so a frame only has to copy
+/// the pixels that changed since the previous one.
+pub struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    width: usize,
+    height: usize,
+    drawn: DirtyRect,
+}
+
+impl Surface {
+    pub fn new(width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+            let bitmap = windows::Win32::Graphics::Gdi::CreateDIBSection(
+                dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )?;
+            let old = SelectObject(dc, HGDIOBJ(bitmap.0));
+
+            Ok(Self {
+                dc,
+                bitmap,
+                old,
+                bits: bits as *mut u32,
+                width: width as usize,
+                height: height as usize,
+                drawn: DirtyRect::EMPTY,
+            })
+        }
+    }
+
+    /// Makes the bitmap equal to `frame`, which must have the size of the surface.
+    pub fn upload(&mut self, frame: &FrameBuffer) {
+        assert_eq!(frame.pixels.len(), self.width * self.height);
+        // The previous frame's area is included so that its pixels are erased.
+        for row in self.drawn.union(frame.dirty).rows(self.width) {
+            let source = &frame.pixels[row.clone()];
+            // A frame pixel (0xAARRGGBB) already has the byte order of a 32-bit bitmap.
+            unsafe {
+                ptr::copy_nonoverlapping(source.as_ptr(), self.bits.add(row.start), source.len());
+            }
+        }
+        self.drawn = frame.dirty;
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -84,12 +163,13 @@ impl OverlayWindow {
 
             let _ = ShowWindow(hwnd, SW_SHOW);
 
-            let overlay = Self {
+            let mut overlay = Self {
                 hwnd,
                 width,
                 height,
                 origin_x,
                 origin_y,
+                surface: Surface::new(width, height)?,
             };
 
             let frame = FrameBuffer::new(width, height);
@@ -108,38 +188,10 @@ impl OverlayWindow {
         (self.origin_x, self.origin_y)
     }
 
-    pub fn present(&self, frame: &FrameBuffer) -> Result<()> {
+    pub fn present(&mut self, frame: &FrameBuffer) -> Result<()> {
+        self.surface.upload(frame);
+
         unsafe {
-            let bgra = frame.as_bgra_bytes();
-            let hdc_screen = windows::Win32::Graphics::Gdi::GetDC(None);
-            let hdc_mem = CreateCompatibleDC(hdc_screen);
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: frame.width as i32,
-                    biHeight: -(frame.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-            let hbmp = windows::Win32::Graphics::Gdi::CreateDIBSection(
-                hdc_mem,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits,
-                None,
-                0,
-            )?;
-            let old = SelectObject(hdc_mem, HGDIOBJ(hbmp.0));
-
-            ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
-
             let point_source = POINT { x: 0, y: 0 };
             let mut size = windows::Win32::Foundation::SIZE {
                 cx: frame.width as i32,
@@ -157,22 +209,20 @@ impl OverlayWindow {
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
 
-            UpdateLayeredWindow(
+            let hdc_screen = windows::Win32::Graphics::Gdi::GetDC(None);
+            let updated = UpdateLayeredWindow(
                 self.hwnd,
                 hdc_screen,
                 Some(&point_dest),
                 Some(&mut size),
-                hdc_mem,
+                self.surface.dc,
                 Some(&point_source),
                 windows::Win32::Foundation::COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            )?;
-
-            SelectObject(hdc_mem, old);
-            let _ = DeleteObject(HGDIOBJ(hbmp.0));
-            let _ = DeleteDC(hdc_mem);
+            );
             windows::Win32::Graphics::Gdi::ReleaseDC(None, hdc_screen);
+            updated?;
         }
 
         Ok(())
