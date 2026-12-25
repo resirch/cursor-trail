@@ -183,7 +183,23 @@ impl TrailConfig {
     }
 }
 
+/// TOML reads `\` as the start of an escape, so a path pasted as "C:\Users\me\a.png" is either an
+/// error or a different path. This writes it the way TOML wants it.
+fn escape_image_path(contents: &str) -> String {
+    let escape = |line: &str| match line.trim_start().starts_with("image_path") {
+        true => line.replace('\\', r"\\"),
+        false => line.to_string(),
+    };
+    contents.split('\n').map(escape).collect::<Vec<_>>().join("\n")
+}
+
 impl AvatarConfig {
+    /// Windows paths cannot hold control characters, but "C:\temp" in TOML contains a tab.
+    fn has_usable_path(&self) -> bool {
+        let path = self.image_path.as_deref().unwrap_or(Path::new(""));
+        !path.to_string_lossy().contains(char::is_control)
+    }
+
     pub fn reset_defaults_preserving_state(&mut self) {
         let enabled = self.enabled;
         let image_path = self.image_path.clone();
@@ -203,9 +219,13 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config at {}", path.display()))?;
-        let config: Config = toml::from_str(&contents)
-            .with_context(|| format!("Failed to parse config at {}", path.display()))?;
-        Ok(config)
+        let parsed = toml::from_str::<Config>(&contents);
+        if !parsed.as_ref().is_ok_and(|config| config.avatar.has_usable_path()) {
+            if let Ok(config) = toml::from_str(&escape_image_path(&contents)) {
+                return Ok(config);
+            }
+        }
+        parsed.with_context(|| format!("Failed to parse config at {}", path.display()))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -229,5 +249,32 @@ impl Config {
             return Ok(());
         }
         Config::default().save(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_path_with_single_backslashes_is_read() {
+        let file = std::env::temp_dir().join(format!("cursor-trail-{}.toml", std::process::id()));
+        for path in [r"C:\Users\me\avatar.png", r"C:\temp\new.png"] {
+            fs::write(&file, format!("[avatar]\nenabled = true\nimage_path = \"{path}\"\n")).unwrap();
+            let config = Config::load(&file).map(|config| config.avatar.image_path);
+            assert_eq!(config.unwrap(), Some(PathBuf::from(path)));
+        }
+        for (written, read) in [
+            (r#"image_path = "C:\\temp\\a.png""#, r"C:\temp\a.png"),
+            (r"image_path = 'C:\temp\a.png'", r"C:\temp\a.png"),
+            (r#"image_path = "C:/temp/a.png""#, "C:/temp/a.png"),
+        ] {
+            fs::write(&file, format!("[avatar]\n{written}\n")).unwrap();
+            let config = Config::load(&file).unwrap();
+            assert_eq!(config.avatar.image_path, Some(PathBuf::from(read)));
+        }
+        fs::write(&file, "[avatar\n").unwrap();
+        assert!(Config::load(&file).is_err());
+        let _ = fs::remove_file(&file);
     }
 }

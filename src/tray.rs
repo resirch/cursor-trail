@@ -74,6 +74,7 @@ pub fn try_open_settings(
     config_path: std::path::PathBuf,
     config: crate::config::Config,
     apply_tx: std::sync::mpsc::Sender<crate::config::Config>,
+    avatar_problem: crate::AvatarProblem,
 ) -> bool {
     if SETTINGS_OPEN
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -83,7 +84,8 @@ pub fn try_open_settings(
     }
 
     std::thread::spawn(move || {
-        let result = crate::settings::run_settings_window(config_path, config, apply_tx);
+        let result =
+            crate::settings::run_settings_window(config_path, config, apply_tx, avatar_problem);
         SETTINGS_OPEN.store(false, Ordering::SeqCst);
         if let Err(error) = result {
             eprintln!("Settings window error: {error}");
