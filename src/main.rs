@@ -70,6 +70,8 @@ fn main() -> Result<()> {
     let mut last_frame = Instant::now();
     let mut running = true;
     let mut cursor_tracker = CursorTracker::new();
+    // The window keeps its last picture, so a blank overlay only has to be sent once.
+    let mut overlay_blank = true;
 
     while running {
         if !overlay.pump_messages() {
@@ -129,11 +131,15 @@ fn main() -> Result<()> {
         let (cursor_x, cursor_y, os_visible) = cursor::query_cursor_state()?;
         let screen_pos = (cursor_x, cursor_y);
 
-        if cursor_tracker.should_hide_overlay(&config.window, screen_pos, os_visible) {
-            trail.clear();
-            avatar.reset();
-            frame.clear();
-            overlay.present(&frame)?;
+        let hidden = cursor_tracker.should_hide_overlay(&config.window, screen_pos, os_visible);
+        if hidden || !(config.trail.enabled || config.avatar.enabled) {
+            if !overlay_blank {
+                trail.clear();
+                avatar.reset();
+                frame.clear();
+                overlay.present(&frame)?;
+                overlay_blank = true;
+            }
 
             let elapsed = now.elapsed();
             if elapsed < target_frame_time {
@@ -152,6 +158,7 @@ fn main() -> Result<()> {
         trail.draw(&mut frame, &config.trail, cursor);
         avatar.draw(&mut frame, cursor, &config.avatar, sprite.as_ref());
         overlay.present(&frame)?;
+        overlay_blank = false;
 
         let elapsed = now.elapsed();
         if elapsed < target_frame_time {
