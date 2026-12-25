@@ -22,6 +22,11 @@ impl TrailSystem {
         self.last_cursor = None;
     }
 
+    /// Two equal values, one update apart, mean that the update did not change the trail.
+    pub fn snapshot(&self) -> (usize, Option<Vec2>, Option<Vec2>) {
+        (self.points.len(), self.points.first().copied(), self.last_cursor)
+    }
+
     pub fn update(&mut self, cursor: Vec2, config: &TrailConfig, dt: f32) {
         if !config.enabled {
             self.points.clear();

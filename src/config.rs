@@ -13,7 +13,7 @@ pub struct Config {
     pub window: WindowConfig,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrailConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
