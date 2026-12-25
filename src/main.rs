@@ -21,7 +21,7 @@ use pendulum::PendulumAvatar;
 use render::{FrameBuffer, Sprite};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use trail::TrailSystem;
 use tray::{try_open_settings, TrayAction, TrayController};
 
@@ -63,7 +63,8 @@ fn main() -> Result<()> {
 
     let mut trail = TrailSystem::new();
     let mut avatar = PendulumAvatar::new();
-    let mut sprite = load_avatar_sprite(&config)?;
+    let mut sprite = AvatarSprite::default();
+    sprite.refresh(&config)?;
 
     let mut target_frame_time =
         Duration::from_secs_f64(1.0 / config.window.fps.max(1) as f64);
@@ -88,7 +89,7 @@ fn main() -> Result<()> {
                 TrayAction::ToggleAvatar => {
                     config.avatar.enabled = !config.avatar.enabled;
                     let _ = config.save(&config_path);
-                    sprite = load_avatar_sprite(&config)?;
+                    sprite.refresh(&config)?;
                     avatar.reset();
                 }
                 TrayAction::Quit => running = false,
@@ -150,7 +151,7 @@ fn main() -> Result<()> {
 
         frame.clear();
         trail.draw(&mut frame, &config.trail, cursor);
-        avatar.draw(&mut frame, cursor, &config.avatar, sprite.as_ref());
+        avatar.draw(&mut frame, cursor, &config.avatar, sprite.image.as_ref());
         overlay.present(&frame)?;
 
         let elapsed = now.elapsed();
@@ -166,29 +167,46 @@ fn apply_config(
     config: &mut Config,
     new_config: Config,
     _overlay: &mut OverlayWindow,
-    sprite: &mut Option<Sprite>,
+    sprite: &mut AvatarSprite,
     avatar: &mut PendulumAvatar,
     target_frame_time: &mut Duration,
 ) -> Result<()> {
     *config = new_config;
-    *sprite = load_avatar_sprite(config)?;
+    sprite.refresh(config)?;
     avatar.reset();
     *target_frame_time = Duration::from_secs_f64(1.0 / config.window.fps.max(1) as f64);
     Ok(())
 }
 
-fn load_avatar_sprite(config: &Config) -> Result<Option<Sprite>> {
-    if !config.avatar.enabled {
-        return Ok(None);
+/// The decoded avatar image and the file it came from. Every config change refreshes it, usually
+/// several times per save, so it is only decoded again when the file is a different one.
+#[derive(Default)]
+struct AvatarSprite {
+    image: Option<Sprite>,
+    source: Option<(PathBuf, SystemTime, u64)>,
+}
+
+impl AvatarSprite {
+    fn refresh(&mut self, config: &Config) -> Result<()> {
+        let path = config.avatar.image_path.as_ref();
+        let Some(path) = path.filter(|_| config.avatar.enabled) else {
+            *self = Self::default();
+            return Ok(());
+        };
+
+        let source = std::fs::metadata(path)
+            .and_then(|file| Ok((path.clone(), file.modified()?, file.len())))
+            .ok();
+        if source.is_some() && source == self.source {
+            return Ok(());
+        }
+
+        let image = image::open(path)
+            .with_context(|| format!("Failed to load avatar image at {}", path.display()))?;
+        self.image = Some(Sprite::from_image(&image.to_rgba8()));
+        self.source = source;
+        Ok(())
     }
-
-    let Some(path) = &config.avatar.image_path else {
-        return Ok(None);
-    };
-
-    let image = image::open(path)
-        .with_context(|| format!("Failed to load avatar image at {}", path.display()))?;
-    Ok(Some(Sprite::from_image(&image.to_rgba8())))
 }
 
 fn watch_config(path: &Path, reload_tx: mpsc::Sender<()>) -> Result<RecommendedWatcher> {
