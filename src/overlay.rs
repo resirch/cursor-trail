@@ -4,7 +4,7 @@ use std::ptr;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    CreateCompatibleDC, DeleteDC, DeleteObject, GdiFlush, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -85,6 +85,8 @@ impl Surface {
     /// Makes the bitmap equal to `frame`, which must have the size of the surface.
     pub fn upload(&mut self, frame: &FrameBuffer) {
         assert_eq!(frame.pixels.len(), self.width * self.height);
+        // Windows must be done with the bitmap before its memory is written to.
+        let _ = unsafe { GdiFlush() };
         // The previous frame's area is included so that its pixels are erased.
         for row in self.drawn.union(frame.dirty).rows(self.width) {
             let source = &frame.pixels[row.clone()];
@@ -269,5 +271,32 @@ pub fn is_cursor_visible() -> Result<bool> {
         let showing_flag = (info.flags.0 & CURSOR_SHOWING.0) != 0;
         let has_cursor = !info.hCursor.is_invalid();
         Ok(showing_flag && has_cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec2;
+
+    #[test]
+    fn surface_always_matches_the_whole_frame() {
+        let (width, height) = (64, 48);
+        let mut frame = FrameBuffer::new(width, height);
+        let mut surface = Surface::new(width, height).unwrap();
+
+        // Move, jump away, leave the screen, come back over an edge, and disappear.
+        let centers = [(10.0, 10.0), (12.0, 11.0), (50.0, 40.0), (-90.0, 5.0), (63.0, 0.0)];
+        for center in centers.map(Some).into_iter().chain([None, Some((0.0, 47.0)), None]) {
+            frame.clear();
+            assert!(frame.pixels.iter().all(|pixel| *pixel == 0));
+            if let Some((x, y)) = center {
+                frame.draw_soft_dot(Vec2::new(x, y), 6.0, [200, 100, 50, 180]);
+            }
+
+            surface.upload(&frame);
+            let bitmap = unsafe { std::slice::from_raw_parts(surface.bits, frame.pixels.len()) };
+            assert!(bitmap == frame.pixels, "bitmap differs with a dot at {center:?}");
+        }
     }
 }
