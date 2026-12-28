@@ -5,6 +5,40 @@ pub struct FrameBuffer {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u32>,
+    /// Every pixel drawn since the last clear is inside this rectangle.
+    pub dirty: DirtyRect,
+}
+
+/// Pixel rectangle; the right and bottom edges are exclusive.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirtyRect {
+    pub left: usize,
+    pub top: usize,
+    pub right: usize,
+    pub bottom: usize,
+}
+
+impl DirtyRect {
+    pub const EMPTY: Self = Self {
+        left: usize::MAX,
+        top: usize::MAX,
+        right: 0,
+        bottom: 0,
+    };
+
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    /// Index range of each row of this rectangle in a buffer `stride` pixels wide.
+    pub fn rows(self, stride: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (self.top..self.bottom).map(move |y| y * stride + self.left..y * stride + self.right)
+    }
 }
 
 pub struct Sprite {
@@ -19,23 +53,15 @@ impl FrameBuffer {
             width,
             height,
             pixels: vec![0; (width * height) as usize],
+            dirty: DirtyRect::EMPTY,
         }
     }
 
     pub fn clear(&mut self) {
-        self.pixels.fill(0);
-    }
-
-    pub fn as_bgra_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.pixels.len() * 4);
-        for pixel in &self.pixels {
-            let a = ((pixel >> 24) & 0xFF) as u8;
-            let r = ((pixel >> 16) & 0xFF) as u8;
-            let g = ((pixel >> 8) & 0xFF) as u8;
-            let b = (pixel & 0xFF) as u8;
-            bytes.extend_from_slice(&[b, g, r, a]);
+        for row in self.dirty.rows(self.width as usize) {
+            self.pixels[row].fill(0);
         }
-        bytes
+        self.dirty = DirtyRect::EMPTY;
     }
 
     fn plot(&mut self, x: i32, y: i32, color: [u8; 4]) {
@@ -44,6 +70,13 @@ impl FrameBuffer {
         }
         let idx = (y as u32 * self.width + x as u32) as usize;
         self.pixels[idx] = blend_pixel(self.pixels[idx], color);
+        let (x, y) = (x as usize, y as usize);
+        self.dirty = self.dirty.union(DirtyRect {
+            left: x,
+            top: y,
+            right: x + 1,
+            bottom: y + 1,
+        });
     }
 
     pub fn fill_circle(&mut self, center: Vec2, radius: f32, color: [u8; 4]) {
